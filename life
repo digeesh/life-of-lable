@@ -1,0 +1,877 @@
+
+from flask import Flask, request, redirect, url_for, render_template_string
+import sqlite3
+import re
+import json
+from datetime import datetime
+
+app = Flask(__name__)
+
+DATABASE = "smartlabel.db"
+
+
+# -----------------------------------
+# DATABASE CONNECTION
+# -----------------------------------
+
+def get_db():
+    connection = sqlite3.connect(DATABASE)
+    connection.row_factory = sqlite3.Row
+    return connection
+
+
+def create_database():
+    connection = get_db()
+
+    connection.execute("""
+        CREATE TABLE IF NOT EXISTS searches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_name TEXT NOT NULL,
+            label_text TEXT NOT NULL,
+            analysis TEXT NOT NULL,
+            search_date TEXT NOT NULL
+        )
+    """)
+
+    connection.commit()
+    connection.close()
+
+
+# -----------------------------------
+# RULE-BASED INGREDIENT DATABASE
+# -----------------------------------
+
+INGREDIENTS = {
+    "sugar": "Sweetening ingredient. High added-sugar intake can increase health risks.",
+    "palm oil": "Vegetable oil containing saturated fat. Check the saturated fat quantity.",
+    "sodium benzoate": "Food preservative used to prevent microbial growth.",
+    "artificial flavour": "Flavouring ingredient used to enhance taste.",
+    "wheat": "Contains gluten and may be unsuitable for people with wheat allergy or coeliac disease.",
+    "milk": "Common allergen. People with milk allergy should check the label.",
+    "salt": "Contains sodium. Excessive sodium intake can contribute to high blood pressure.",
+    "aspartame": "Low-calorie sweetener. People with PKU must avoid phenylalanine.",
+    "citric acid": "Acidity regulator commonly used in food products.",
+    "monosodium glutamate": "Flavour enhancer also known as MSG.",
+    "sodium nitrite": "Preservative used in some processed meat products.",
+    "soy": "Common food allergen.",
+    "peanut": "Major food allergen that can cause severe allergic reactions.",
+    "egg": "Common food allergen.",
+    "almond": "Tree nut allergen."
+}
+
+
+# -----------------------------------
+# PRODUCT LABEL ANALYSIS
+# -----------------------------------
+
+def analyze_product(label):
+
+    text = label.lower()
+
+    result = {
+        "ingredients": [],
+        "nutrition": [],
+        "warnings": []
+    }
+
+    # Ingredient detection
+    for ingredient, description in INGREDIENTS.items():
+
+        if re.search(
+            r"(?<![a-z])" + re.escape(ingredient) + r"(?![a-z])",
+            text
+        ):
+
+            result["ingredients"].append({
+                "name": ingredient.title(),
+                "description": description
+            })
+
+    # Nutrition extraction
+    nutrition_patterns = {
+        "Energy": r"(?:energy|calories?)\s*[:\-]?\s*([\d.]+)\s*(kcal)?",
+        "Sugar": r"sugars?\s*[:\-]?\s*([\d.]+)\s*g",
+        "Total Fat": r"total\s+fat\s*[:\-]?\s*([\d.]+)\s*g",
+        "Protein": r"protein\s*[:\-]?\s*([\d.]+)\s*g",
+        "Sodium": r"sodium\s*[:\-]?\s*([\d.]+)\s*mg"
+    }
+
+    for name, pattern in nutrition_patterns.items():
+
+        match = re.search(pattern, text, re.IGNORECASE)
+
+        if match:
+
+            unit = "kcal" if name == "Energy" else (
+                "mg" if name == "Sodium" else "g"
+            )
+
+            result["nutrition"].append({
+                "name": name,
+                "value": match.group(1) + " " + unit
+            })
+
+    # Warning detection
+    warning_rules = {
+        "allergen": "Check the allergen declaration before consuming.",
+        "may contain": "Possible cross-contamination warning.",
+        "not suitable": "Product contains a suitability warning.",
+        "expiry": "Check the expiry date before use.",
+        "warning": "The label contains a safety warning.",
+        "phenylalanine": "Important warning for people with PKU."
+    }
+
+    for keyword, message in warning_rules.items():
+
+        if keyword in text:
+
+            result["warnings"].append(message)
+
+    return result
+
+
+# -----------------------------------
+# WEBSITE DESIGN
+# -----------------------------------
+
+HTML = """
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<title>SmartLabel - Product Analyzer</title>
+
+<style>
+
+* {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+}
+
+body {
+    background: #0b1120;
+    color: #f1f5f9;
+    font-family: Arial, sans-serif;
+}
+
+.sidebar {
+    position: fixed;
+    width: 235px;
+    height: 100vh;
+    background: #101a2d;
+    padding: 30px 20px;
+    border-right: 1px solid #26364d;
+}
+
+.logo {
+    color: #60e6c1;
+    font-size: 25px;
+    font-weight: bold;
+}
+
+.subtitle {
+    color: #8191a7;
+    font-size: 10px;
+    margin-top: 8px;
+    letter-spacing: 2px;
+}
+
+nav {
+    margin-top: 50px;
+}
+
+nav a {
+    display: block;
+    padding: 15px;
+    margin: 10px 0;
+    text-decoration: none;
+    color: #b4c1d1;
+    border-radius: 8px;
+}
+
+nav a:hover {
+    background: #1c3041;
+    color: #60e6c1;
+}
+
+main {
+    margin-left: 235px;
+    padding: 35px;
+    max-width: 1600px;
+}
+
+header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 30px;
+    gap: 15px;
+}
+
+header p {
+    color: #8b9bb0;
+    margin-top: 8px;
+}
+
+.status {
+    background: #12332e;
+    color: #60e6c1;
+    padding: 12px;
+    border-radius: 20px;
+    font-size: 12px;
+}
+
+.hero {
+    background: linear-gradient(120deg, #153c40, #1d3154);
+    border-radius: 18px;
+    padding: 40px;
+    margin-bottom: 25px;
+}
+
+.hero small {
+    color: #60e6c1;
+    letter-spacing: 2px;
+}
+
+.hero h2 {
+    font-size: 35px;
+    margin: 20px 0;
+}
+
+.hero p {
+    color: #c1d1dc;
+    line-height: 1.7;
+}
+
+.stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 18px;
+    margin: 25px 0;
+}
+
+.card, .panel {
+    background: #111c30;
+    border: 1px solid #26364d;
+    border-radius: 13px;
+    padding: 25px;
+}
+
+.card p {
+    color: #9aabc0;
+}
+
+.card h2 {
+    color: #60e6c1;
+    font-size: 32px;
+    margin-top: 15px;
+}
+
+.panel {
+    margin-top: 25px;
+}
+
+.panel h2 {
+    margin-bottom: 10px;
+}
+
+.description {
+    color: #8b9bb0;
+    margin-bottom: 25px;
+    line-height: 1.5;
+}
+
+label {
+    display: block;
+    margin: 20px 0 10px;
+    font-weight: bold;
+}
+
+input, textarea {
+    width: 100%;
+    padding: 15px;
+    background: #0b1425;
+    border: 1px solid #34445c;
+    border-radius: 8px;
+    color: white;
+    font-size: 15px;
+}
+
+input:focus, textarea:focus {
+    outline: none;
+    border-color: #60e6c1;
+}
+
+textarea {
+    resize: vertical;
+}
+
+button {
+    border: none;
+    cursor: pointer;
+    border-radius: 8px;
+    padding: 12px 18px;
+    font-weight: bold;
+}
+
+.analyze {
+    margin-top: 20px;
+    background: #60e6c1;
+    color: #09251f;
+}
+
+.analyze:hover {
+    background: #40cda6;
+}
+
+.result-box {
+    background: #0b1425;
+    border: 1px solid #2a3a50;
+    padding: 18px;
+    border-radius: 9px;
+    margin-top: 15px;
+    line-height: 1.6;
+}
+
+.result-box strong {
+    color: #60e6c1;
+}
+
+.result-box p {
+    color: #b5c2d1;
+    margin-top: 5px;
+}
+
+.warning strong {
+    color: #ffb56b;
+}
+
+.history {
+    margin-top: 15px;
+    padding: 18px;
+    background: #0b1425;
+    border: 1px solid #26364d;
+    border-radius: 9px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 15px;
+}
+
+.history p {
+    color: #8b9bb0;
+    margin-top: 8px;
+    font-size: 13px;
+}
+
+.secondary {
+    background: #1d3541;
+    color: #60e6c1;
+    margin-top: 10px;
+}
+
+.delete {
+    background: #39202a;
+    color: #ff9bad;
+}
+
+.clear {
+    background: #39202a;
+    color: #ff9bad;
+    float: right;
+}
+
+.empty {
+    color: #8191a7;
+    text-align: center;
+    padding: 30px;
+}
+
+footer {
+    color: #8191a7;
+    text-align: center;
+    padding: 35px 10px;
+    line-height: 2;
+}
+
+footer small {
+    font-size: 11px;
+}
+
+@media(max-width: 850px) {
+
+    .sidebar {
+        position: relative;
+        width: 100%;
+        height: auto;
+    }
+
+    nav {
+        display: flex;
+        flex-wrap: wrap;
+        margin-top: 20px;
+    }
+
+    main {
+        margin-left: 0;
+        padding: 20px;
+    }
+
+    .stats {
+        grid-template-columns: 1fr;
+    }
+
+}
+
+@media(max-width: 500px) {
+
+    header, .history {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+
+    .hero h2 {
+        font-size: 26px;
+    }
+
+}
+
+</style>
+
+</head>
+
+<body>
+
+<div class="sidebar">
+
+    <div class="logo">✦ SmartLabel</div>
+
+    <div class="subtitle">PRODUCT INTELLIGENCE</div>
+
+    <nav>
+        <a href="#dashboard">▦ Dashboard</a>
+        <a href="#analyzer">⌕ Analyze Product</a>
+        <a href="#history">◷ Search History</a>
+    </nav>
+
+</div>
+
+
+<main>
+
+<header>
+
+    <div>
+        <h1>Product Label Analyzer</h1>
+        <p>Understand what's inside your products.</p>
+    </div>
+
+    <div class="status">● System Online</div>
+
+</header>
+
+
+<section id="dashboard">
+
+<div class="hero">
+
+    <small>SMART PRODUCT ANALYSIS</small>
+
+    <h2>Make informed choices.</h2>
+
+    <p>
+        Understand ingredients, nutrition and safety information
+        through our rule-based product analysis system.
+    </p>
+
+</div>
+
+
+<div class="stats">
+
+    <div class="card">
+        <p>Total Searches</p>
+        <h2>{{ total }}</h2>
+    </div>
+
+    <div class="card">
+        <p>Unique Products</p>
+        <h2>{{ unique }}</h2>
+    </div>
+
+    <div class="card">
+        <p>Recent Searches</p>
+        <h2>{{ recent }}</h2>
+    </div>
+
+</div>
+
+</section>
+
+
+<section id="analyzer" class="panel">
+
+    <h2>Analyze Product</h2>
+
+    <p class="description">
+        Enter the product name and information printed on its label.
+    </p>
+
+    <form action="/analyze" method="POST">
+
+        <label>Product Name</label>
+
+        <input
+            type="text"
+            name="product_name"
+            placeholder="Example: Chocolate Biscuits"
+            required
+            maxlength="150"
+        >
+
+        <label>Ingredients / Product Label</label>
+
+        <textarea
+            name="label_text"
+            rows="7"
+            placeholder="Enter ingredients, nutrition values and warnings..."
+            required
+            maxlength="10000"
+        ></textarea>
+
+        <button class="analyze" type="submit">
+            Analyze Product →
+        </button>
+
+    </form>
+
+</section>
+
+
+{% if result %}
+
+<section class="panel">
+
+    <h2>Analysis Results</h2>
+
+    <p class="description">
+        Product: {{ product_name }}
+    </p>
+
+
+    <h3>Ingredient Information</h3>
+
+    {% if result.ingredients %}
+
+        {% for item in result.ingredients %}
+
+        <div class="result-box">
+            <strong>{{ item.name }}</strong>
+            <p>{{ item.description }}</p>
+        </div>
+
+        {% endfor %}
+
+    {% else %}
+
+        <div class="result-box">
+            No matching ingredients found in the current database.
+        </div>
+
+    {% endif %}
+
+
+    <br>
+    <h3>Nutrition Information</h3>
+
+    {% if result.nutrition %}
+
+        {% for item in result.nutrition %}
+
+        <div class="result-box">
+            <strong>{{ item.name }}</strong>
+            <p>{{ item.value }}</p>
+        </div>
+
+        {% endfor %}
+
+    {% else %}
+
+        <div class="result-box">
+            No recognized nutrition values found.
+        </div>
+
+    {% endif %}
+
+
+    <br>
+    <h3>Warnings & Safety</h3>
+
+    {% if result.warnings %}
+
+        {% for item in result.warnings %}
+
+        <div class="result-box warning">
+            <strong>⚠ Attention</strong>
+            <p>{{ item }}</p>
+        </div>
+
+        {% endfor %}
+
+    {% else %}
+
+        <div class="result-box">
+            No recognized warning keywords found.
+        </div>
+
+    {% endif %}
+
+    <p class="description" style="margin-top:20px">
+        Educational analysis only. This is not a complete safety
+        assessment or a medical recommendation.
+    </p>
+
+</section>
+
+{% endif %}
+
+
+<section id="history" class="panel">
+
+    <h2>Search History</h2>
+
+    <p class="description">
+        Your previous product analyses are saved in the database.
+    </p>
+
+    {% if searches %}
+
+    <form action="/clear" method="POST"
+          onsubmit="return confirm('Clear all search history?')">
+
+        <button class="clear" type="submit">
+            Clear History
+        </button>
+
+    </form>
+
+    <div style="clear:both"></div>
+
+    {% for item in searches %}
+
+    <div class="history">
+
+        <div>
+
+            <strong>{{ item.product_name }}</strong>
+
+            <p>{{ item.search_date }}</p>
+
+        </div>
+
+        <div>
+
+            <a href="/?view={{ item.id }}">
+                <button class="secondary">View</button>
+            </a>
+
+            <form action="/delete/{{ item.id }}"
+                  method="POST"
+                  style="display:inline"
+                  onsubmit="return confirm('Delete this search?')">
+
+                <button class="delete" type="submit">
+                    Delete
+                </button>
+
+            </form>
+
+        </div>
+
+    </div>
+
+    {% endfor %}
+
+    {% else %}
+
+    <div class="empty">
+        No search history available yet.
+    </div>
+
+    {% endif %}
+
+</section>
+
+
+<footer>
+
+    <p>© 2026 SmartLabel | Product Label Analyzer</p>
+
+    <small>Simple. Smart. Transparent.</small>
+
+</footer>
+
+</main>
+
+</body>
+</html>
+"""
+
+
+# -----------------------------------
+# HOME PAGE
+# -----------------------------------
+
+@app.route("/")
+def home():
+
+    connection = get_db()
+
+    searches = connection.execute(
+        "SELECT * FROM searches ORDER BY id DESC"
+    ).fetchall()
+
+    total = len(searches)
+
+    unique = len(set(
+        item["product_name"].lower()
+        for item in searches
+    ))
+
+    recent = min(total, 5)
+
+    result = None
+    product_name = ""
+
+    view_id = request.args.get("view", type=int)
+
+    if view_id:
+
+        selected = connection.execute(
+            "SELECT * FROM searches WHERE id = ?",
+            (view_id,)
+        ).fetchone()
+
+        if selected:
+
+            result = json.loads(selected["analysis"])
+            product_name = selected["product_name"]
+
+    connection.close()
+
+    return render_template_string(
+        HTML,
+        searches=searches,
+        total=total,
+        unique=unique,
+        recent=recent,
+        result=result,
+        product_name=product_name
+    )
+
+
+# -----------------------------------
+# ANALYZE AND STORE SEARCH
+# -----------------------------------
+
+@app.route("/analyze", methods=["POST"])
+def analyze():
+
+    product_name = request.form.get(
+        "product_name", ""
+    ).strip()
+
+    label_text = request.form.get(
+        "label_text", ""
+    ).strip()
+
+    if not product_name or not label_text:
+        return redirect(url_for("home"))
+
+    if len(product_name) > 150 or len(label_text) > 10000:
+        return "Input is too long.", 400
+
+    result = analyze_product(label_text)
+
+    connection = get_db()
+
+    cursor = connection.execute(
+        """
+        INSERT INTO searches
+        (product_name, label_text, analysis, search_date)
+        VALUES (?, ?, ?, ?)
+        """,
+        (
+            product_name,
+            label_text,
+            json.dumps(result),
+            datetime.now().strftime("%d-%m-%Y %I:%M %p")
+        )
+    )
+
+    search_id = cursor.lastrowid
+
+    connection.commit()
+    connection.close()
+
+    return redirect(url_for("home", view=search_id))
+
+
+# -----------------------------------
+# DELETE ONE SEARCH
+# -----------------------------------
+
+@app.route("/delete/<int:search_id>", methods=["POST"])
+def delete(search_id):
+
+    connection = get_db()
+
+    connection.execute(
+        "DELETE FROM searches WHERE id = ?",
+        (search_id,)
+    )
+
+    connection.commit()
+    connection.close()
+
+    return redirect(url_for("home"))
+
+
+# -----------------------------------
+# CLEAR SEARCH HISTORY
+# -----------------------------------
+
+@app.route("/clear", methods=["POST"])
+def clear():
+
+    connection = get_db()
+
+    connection.execute("DELETE FROM searches")
+
+    connection.commit()
+    connection.close()
+
+    return redirect(url_for("home"))
+
+
+# -----------------------------------
+# START APPLICATION
+# -----------------------------------
+
+if __name__ == "__main__":
+
+    create_database()
+
+    print("SmartLabel server is starting...")
+
+
+    app.run(
+    host="0.0.0.0",
+    port=5000,
+    debug=False
+)
